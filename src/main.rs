@@ -1,369 +1,152 @@
 // fedora-gpu-manager
-// GTK4 / libadwaita — GPU driver detection and management for Fedora 44+
+// GTK4 / libadwaita window: shows each graphics card and what it needs.
 
-use gtk4::prelude::*;
-use libadwaita::prelude::*;
+mod gpu;
+mod nvidia_branch;
+
+use gpu::{GpuInfo, NvidiaPlan, System, Vendor};
 use libadwaita as adw;
-use once_cell::sync::Lazy;
-use regex::Regex;
-use std::collections::HashMap;
-use std::process::{Command, Stdio};
+use adw::prelude::*;
+use gtk4::glib;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::thread;
 
-mod nvidia_branch;
-use nvidia_branch::{nvidia_driver_branch, nvidia_packages_for_branch};
+const APP_ID: &str = "io.github.rxmccaf.GpuManager";
+const APP_NAME: &str = "GPU Driver Manager";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const APP_ID:      &str = "org.fedoraproject.GpuManager";
-const APP_NAME:    &str = "GPU Driver Manager";
-const APP_VERSION: &str = "1.2.0";
-
-
-// ---------------------------------------------------------------------------
-// Core command runner
-// ---------------------------------------------------------------------------
-
-fn run_cmd(cmd: &str) -> String {
-    Command::new("bash")
-        .args(["-c", cmd])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
-}
-
-// ---------------------------------------------------------------------------
-// glxinfo parsing
-// ---------------------------------------------------------------------------
-
-fn parse_glxinfo() -> Vec<(String, String)> {
-    let raw = run_cmd("glxinfo -B 2>/dev/null");
-    if raw.is_empty() { return vec![]; }
-
-    let mut fields = Vec::new();
-
-    let patterns: &[(&str, &str)] = &[
-        (r"direct rendering:\s*(\S+)",           "Direct rendering"),
-        (r"Vendor:\s*(.+?)\s*(?:\(|$)",          "GL vendor"),
-        (r"Device:\s*(.+?)\s*\(0x",              "GL device"),
-        (r"^\s+Version:\s*(\S+)",                "Mesa version"),
-        (r"Accelerated:\s*(\S+)",                 "Accelerated"),
-        (r"Video memory:\s*(\S+)",                "Video memory"),
-        (r"OpenGL version string:\s*(.+)",         "OpenGL version"),
-        (r"OpenGL renderer string:\s*(.+)",        "OpenGL renderer"),
-        (r"OpenGL ES profile version string:\s*(.+)", "OpenGL ES version"),
-    ];
-
-    for (pat, label) in patterns {
-        if let Ok(re) = regex::Regex::new(pat) {
-            if let Some(cap) = re.captures(&raw) {
-                if let Some(m) = cap.get(1) {
-                    let val = m.as_str().trim().to_string();
-                    if !val.is_empty() {
-                        fields.push((label.to_string(), val));
-                    }
-                }
-            }
-        }
-    }
-    fields
-}
-
-
-
-#[derive(Debug, Clone)]
-pub struct GpuInfo {
-    pub slot:           String,
-    pub name:           String,
-    pub pci_id:         String,
-    pub vendor:         Vendor,
-    pub driver_in_use:  String,
-    pub driver_modules: String,
-    pub installed_pkgs: HashMap<String, String>,
-    pub available_pkgs: HashMap<String, String>,
-    pub extra:          Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Vendor { Nvidia, Amd, Intel, Unknown }
-
-impl Vendor {
-    fn from_pci_id(id: &str) -> Self {
-        match id.split(':').next().unwrap_or("").to_lowercase().as_str() {
-            "10de" => Vendor::Nvidia,
-            "1002" => Vendor::Amd,
-            "8086" => Vendor::Intel,
-            _      => Vendor::Unknown,
-        }
-    }
-    fn label(&self) -> &str {
-        match self {
-            Vendor::Nvidia  => "NVIDIA",
-            Vendor::Amd     => "AMD",
-            Vendor::Intel   => "Intel",
-            Vendor::Unknown => "Unknown",
-        }
-    }
-    fn subtitle(&self) -> &str {
-        match self {
-            Vendor::Nvidia  => "Proprietary driver via RPM Fusion nonfree (akmod-nvidia)",
-            Vendor::Amd     => "Open-source amdgpu driver (in-kernel) · Mesa via main Fedora repos",
-            Vendor::Intel   => "Open-source i915/xe driver (in-kernel) · No additional repos required",
-            Vendor::Unknown => "Unknown vendor",
-        }
-    }
-    // Known AMD integrated GPU PCI device IDs
-    fn is_amd_igpu(pci_id: &str) -> bool {
-        matches!(pci_id.to_lowercase().as_str(),
-            "1002:164e" | "1002:164c" |  // Raphael (Zen 4 desktop, 7000 series)
-            "1002:1681" | "1002:1680" |  // Rembrandt (Zen 3+, 6000 series)
-            "1002:15bf" | "1002:15c8" |  // Phoenix (Zen 4 mobile, 7040 series)
-            "1002:15c9" | "1002:15ca" |  // Phoenix 2
-            "1002:1900" | "1002:1901"    // Strix / Hawk Point (Zen 5)
-        )
-    }
-}
-
-pub fn detect_gpus() -> Vec<GpuInfo> {
-    static BLOCK_SPLIT: Lazy<Regex> = Lazy::new(||
-        Regex::new(r"(?m)^([0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])").unwrap());
-    static GPU_CLASS:   Lazy<Regex> = Lazy::new(||
-        Regex::new(r"(?i)\b(VGA|3D|Display)\b").unwrap());
-    static SLOT:        Lazy<Regex> = Lazy::new(||
-        Regex::new(r"^([0-9a-fA-F:.]+)\s").unwrap());
-    static PCIID:       Lazy<Regex> = Lazy::new(||
-        Regex::new(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\]").unwrap());
-    static CTRL:        Lazy<Regex> = Lazy::new(||
-        Regex::new(r"(?i)^[0-9a-fA-F:.]+\s+\S+\s+controller:\s*").unwrap());
-    static TRAIL_ID:    Lazy<Regex> = Lazy::new(||
-        Regex::new(r"\s*\[[0-9a-fA-F:]+\]\s*$").unwrap());
-    static DRV_USE:     Lazy<Regex> = Lazy::new(||
-        Regex::new(r"^\s+Kernel driver in use:\s*(.+)").unwrap());
-    static DRV_MODS:    Lazy<Regex> = Lazy::new(||
-        Regex::new(r"^\s+Kernel modules:\s*(.+)").unwrap());
-
-    let raw = run_cmd("lspci -nn -k");
-    let mut gpus = Vec::new();
-
-    let matches: Vec<_> = BLOCK_SPLIT.find_iter(&raw).collect();
-    let splits: Vec<&str> = BLOCK_SPLIT.split(&raw).skip(1).collect();
-    let owned_blocks: Vec<String> = matches.iter().zip(splits.iter())
-        .map(|(m, rest)| format!("{}{}", m.as_str(), rest))
-        .collect();
-
-    for block in &owned_blocks {
-        let first = block.lines().next().unwrap_or("");
-        if !GPU_CLASS.is_match(first) { continue; }
-
-        let slot   = SLOT.captures(first)
-                         .map(|c| c[1].to_string())
-                         .unwrap_or_else(|| "?".into());
-        let pci_id = PCIID.captures(first)
-                          .map(|c| c[1].to_string())
-                          .unwrap_or_else(|| "?".into());
-        let name   = TRAIL_ID.replace(&CTRL.replace(first, ""), "")
-                              .trim().to_string();
-        let vendor = Vendor::from_pci_id(&pci_id);
-
-        let mut driver_in_use  = String::new();
-        let mut driver_modules = String::new();
-        for line in block.lines() {
-            if let Some(c) = DRV_USE.captures(line)  { driver_in_use  = c[1].trim().into(); }
-            if let Some(c) = DRV_MODS.captures(line) { driver_modules = c[1].trim().into(); }
-        }
-
-        gpus.push(GpuInfo {
-            slot, name, pci_id, vendor,
-            driver_in_use:  if driver_in_use.is_empty()  { "none".into() } else { driver_in_use },
-            driver_modules: if driver_modules.is_empty() { "none".into() } else { driver_modules },
-            installed_pkgs: HashMap::new(),
-            available_pkgs: HashMap::new(),
-            extra:          Vec::new(),
-        });
-    }
-    gpus
-}
-
-pub fn rpmfusion_enabled() -> (bool, bool) {
-    // Parse repo files directly — faster and more reliable than `dnf repolist enabled`
-    let free = !run_cmd(
-        "grep -rl 'enabled=1' /etc/yum.repos.d/rpmfusion-free*.repo 2>/dev/null | grep -v nonfree"
-    ).is_empty();
-    let nonfree = !run_cmd(
-        "grep -rl 'enabled=1' /etc/yum.repos.d/rpmfusion-nonfree*.repo 2>/dev/null"
-    ).is_empty();
-    (free, nonfree)
-}
-
-pub fn rpmfusion_installed() -> (bool, bool) {
-    // Check if the release packages themselves are installed (different from enabled)
-    let free    = !run_cmd("rpm -q rpmfusion-free-release 2>/dev/null | grep -v 'not installed'").is_empty();
-    let nonfree = !run_cmd("rpm -q rpmfusion-nonfree-release 2>/dev/null | grep -v 'not installed'").is_empty();
-    (free, nonfree)
-}
-
-fn query_installed(patterns: &[&str]) -> HashMap<String, String> {
-    let mut result = HashMap::new();
-    for pat in patterns {
-        let out = run_cmd(&format!(
-            "rpm -q {pat} --queryformat '%{{NAME}} %{{VERSION}}-%{{RELEASE}}\\n' 2>/dev/null"
-        ));
-        for line in out.lines() {
-            let parts: Vec<&str> = line.splitn(2, ' ').collect();
-            if parts.len() == 2 && !line.contains("not installed") {
-                result.insert(parts[0].to_string(), parts[1].to_string());
-            }
-        }
-    }
-    result
-}
-
-fn query_available(patterns: &[&str]) -> HashMap<String, String> {
-    static LINE_RE: Lazy<Regex> = Lazy::new(||
-        Regex::new(r"^(\S+)\.\S+\s+(\S+)\s+").unwrap());
-    let mut result = HashMap::new();
-    for pat in patterns {
-        let out = run_cmd(&format!("dnf list --available --cacheonly {pat} 2>/dev/null"));
-        for line in out.lines() {
-            if let Some(c) = LINE_RE.captures(line) {
-                let name = c[1].to_string();
-                let ver  = c[2].to_string();
-                if patterns.iter().any(|p| name.contains(&p.replace('*', ""))) {
-                    result.insert(name, ver);
-                }
-            }
-        }
-    }
-    result
-}
-
-pub fn enrich_gpu(gpu: &mut GpuInfo) {
-    match gpu.vendor {
-        Vendor::Nvidia => {
-            let smi = run_cmd(
-                "nvidia-smi --query-gpu=driver_version,vbios_version \
-                 --format=csv,noheader 2>/dev/null | head -1");
-            if !smi.is_empty() {
-                let parts: Vec<&str> = smi.split(',').map(str::trim).collect();
-                if let Some(v) = parts.first() {
-                    gpu.extra.push(("nvidia-smi driver".into(), v.to_string()));
-                }
-                if parts.len() > 1 {
-                    gpu.extra.push(("VBIOS version".into(), parts[1].to_string()));
-                }
-            }
-            // Detect correct driver branch for this GPU
-            let device_id = gpu.pci_id.split(':').nth(1).unwrap_or("");
-            let branch = nvidia_driver_branch(device_id);
-            gpu.extra.push(("Driver branch".into(), match branch {
-                "390xx" => "390xx legacy (Kepler)".into(),
-                "470xx" => "470xx legacy (Maxwell/Pascal)".into(),
-                _       => "Current (Turing/Ampere/Ada/Blackwell)".into(),
-            }));
-            gpu.installed_pkgs = query_installed(&[
-                "akmod-nvidia", "akmod-nvidia-390xx", "akmod-nvidia-470xx",
-                "xorg-x11-drv-nvidia", "xorg-x11-drv-nvidia-390xx", "xorg-x11-drv-nvidia-470xx",
-                "xorg-x11-drv-nvidia-power", "nvidia-settings",
-                "nvidia-settings-390xx", "nvidia-settings-470xx",
-                "nvidia-modprobe", "libva-nvidia-driver",
-            ]);
-            let avail_pkgs: &[&str] = match branch {
-                "390xx" => &["akmod-nvidia-390xx", "xorg-x11-drv-nvidia-390xx"],
-                "470xx" => &["akmod-nvidia-470xx", "xorg-x11-drv-nvidia-470xx"],
-                _       => &["akmod-nvidia", "xorg-x11-drv-nvidia"],
-            };
-            gpu.available_pkgs = query_available(avail_pkgs);
-        }
-        Vendor::Amd => {
-            let vk = run_cmd(
-                "vulkaninfo --summary 2>/dev/null | grep -iE 'deviceName|driverVersion' | head -2");
-            let mut seen = std::collections::HashSet::new();
-            for line in vk.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    let key = k.trim().to_string();
-                    if seen.insert(key.clone()) {
-                        gpu.extra.push((key, v.trim().to_string()));
-                    }
-                }
-            }
-            gpu.installed_pkgs = query_installed(&[
-                "mesa-dri-drivers",
-                "mesa-vulkan-drivers",
-                "xorg-x11-drv-amdgpu",
-            ]);
-            gpu.available_pkgs = query_available(&[
-                "mesa-dri-drivers",
-                "mesa-vulkan-drivers",
-                "xorg-x11-drv-amdgpu",
-            ]);
-        }
-        Vendor::Intel => {
-            gpu.installed_pkgs = query_installed(&[
-                "intel-media-driver",
-                "libva-intel-driver",
-                "xorg-x11-drv-intel",
-            ]);
-            gpu.available_pkgs = query_available(&[
-                "intel-media-driver",
-                "libva-intel-driver",
-            ]);
-        }
-        Vendor::Unknown => {}
-    }
-}
+const HELP: &[(&str, &str)] = &[
+    ("What this program does",
+     "It finds each graphics card, works out which driver it needs, and installs that \
+      driver from RPM Fusion if you ask it to. AMD and Intel drivers are already part of Fedora, \
+      so those cards usually need nothing."),
+    ("After installing an NVIDIA driver",
+     "The driver has to be built for your kernel, which can take several minutes. Watch the \
+      Log page and wait for \"Done\" before you reboot."),
+    ("After a kernel update",
+     "Fedora normally rebuilds the NVIDIA driver by itself. If you come back to a low-resolution \
+      or blank desktop, use \"Rebuild the driver\" on the card's page. It runs akmods --force and \
+      dracut --force for your newest kernel."),
+    ("Secure Boot",
+     "With Secure Boot on, the NVIDIA driver only loads if its signing key is enrolled. This is done \
+      once per machine, in a terminal:\n\n\
+      sudo kmodgenca -a\n\
+      sudo mokutil --import /etc/pki/akmods/certs/public_key.der\n\n\
+      Choose a one-time password, reboot, pick \"Enroll MOK\" on the blue screen, and type that \
+      password. If your NVIDIA driver is already running, this is already done."),
+    ("Old NVIDIA cards",
+     "The 470xx and 390xx drivers only work with X11. Fedora's normal GNOME desktop is \
+      Wayland only, so on those cards the built-in nouveau driver is usually the better choice."),
+    ("Intel Arc",
+     "Arc cards work without installing anything. The optional extras add video encoding, compute \
+      (OpenCL) and the intel_gpu_top monitor. Support here is new, and reports from Arc owners \
+      are welcome on the project page."),
+    ("Undoing it",
+     "To go back to the built-in driver, run this in a terminal and reboot:\n\n\
+      sudo dnf remove '*nvidia*' --exclude nvidia-gpu-firmware"),
+    ("Command line",
+     "fedora-gpu-manager --list prints the same information without opening a window. \
+      See also: man fedora-gpu-manager"),
+];
 
 // ---------------------------------------------------------------------------
-// RPM Fusion install command (full URL install for fresh systems)
+// Shared window state
 // ---------------------------------------------------------------------------
 
-pub fn install_rpmfusion_cmd() -> String {
-    let ver = run_cmd("rpm -E %fedora");
-    let ver = if ver.is_empty() { "$(rpm -E %fedora)".into() } else { ver };
-    format!(
-        "dnf install -y \
-         https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{ver}.noarch.rpm \
-         https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{ver}.noarch.rpm && \
-         dnf config-manager setopt fedora-cisco-openh264.enabled=1"
-    )
+struct Ui {
+    win: adw::ApplicationWindow,
+    stack: adw::ViewStack,
+    log_page: gtk4::ScrolledWindow,
+    log: gtk4::TextBuffer,
+    refresh: gtk4::Button,
+    spinner: gtk4::Spinner,
+    busy: Cell<bool>,
+    scanning: Cell<bool>,
+    pages: RefCell<Vec<gtk4::Widget>>,
+    lspci_file: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// Generic pkexec runner — runs any command via pkexec, streams to log channel
-// ---------------------------------------------------------------------------
+impl Ui {
+    fn log(&self, text: &str) {
+        self.log.insert(&mut self.log.end_iter(), text);
+        let adj = self.log_page.vadjustment();
+        glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+    }
 
-fn spawn_pkexec(cmd: String, tx: async_channel::Sender<String>) {
-    let _ = tx.send_blocking(format!("▶ {cmd}\n\n"));
+    fn set_busy(&self, on: bool) {
+        self.busy.set(on);
+        self.refresh.set_sensitive(!on);
+        self.spinner.set_visible(on);
+        self.spinner.set_spinning(on);
+    }
+
+    fn message(&self, heading: &str, body: &str) {
+        let d = adw::AlertDialog::new(Some(heading), Some(body));
+        d.add_response("ok", "OK");
+        d.present(Some(&self.win));
+    }
+}
+
+/// Runs a script as root and streams its output to the Log page.
+fn run_as_root(ui: &Rc<Ui>, title: &str, script: String) {
+    if ui.busy.get() {
+        ui.message("Something is already running", "Wait for it to finish, then try again.");
+        return;
+    }
+    ui.set_busy(true);
+    ui.stack.set_visible_child_name("log");
+    ui.log(&format!("▶ {title}\n\n"));
+
+    let (tx, rx) = async_channel::unbounded::<Result<String, bool>>();
     thread::spawn(move || {
+        // One pipe for both streams, so messages stay in order.
         let child = Command::new("pkexec")
-            .args(["bash", "-c", &cmd])
+            .args(["bash", "-c", &format!("exec 2>&1\n{script}")])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn();
-
-        match child {
+        let mut child = match child {
+            Ok(c) => c,
             Err(e) => {
-                let _ = tx.send_blocking(format!("✗ Failed to spawn pkexec: {e}\n"));
+                let _ = tx.send_blocking(Ok(format!("Could not run pkexec: {e}\n")));
+                let _ = tx.send_blocking(Err(false));
+                return;
             }
-            Ok(mut child) => {
-                let tx_out = tx.clone();
-                let tx_err = tx.clone();
-                if let Some(stdout) = child.stdout.take() {
-                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                        let _ = tx_out.send_blocking(format!("{line}\n"));
-                    }
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                        let _ = tx_err.send_blocking(format!("{line}\n"));
-                    }
-                }
-                let done = match child.wait() {
-                    Ok(s) if s.success() => "\n✓ Done. Please refresh.\n".to_string(),
-                    Ok(s)  => format!("\n✗ Failed (exit {})\n", s.code().unwrap_or(-1)),
-                    Err(e) => format!("\n✗ wait() error: {e}\n"),
-                };
-                let _ = tx.send_blocking(done);
+        };
+        if let Some(out) = child.stdout.take() {
+            let mut out = BufReader::new(out);
+            let mut buf = Vec::new();
+            while matches!(out.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+                let _ = tx.send_blocking(Ok(String::from_utf8_lossy(&buf).into_owned()));
+                buf.clear();
             }
         }
+        let status = child.wait();
+        // pkexec returns 126 or 127 when the password box is cancelled.
+        if let Ok(Some(126 | 127)) = status.as_ref().map(|s| s.code()) {
+            let _ = tx.send_blocking(Ok("Permission was not given, so nothing was changed.\n".into()));
+        }
+        let _ = tx.send_blocking(Err(status.is_ok_and(|s| s.success())));
+    });
+
+    let ui = ui.clone();
+    glib::MainContext::default().spawn_local(async move {
+        while let Ok(msg) = rx.recv().await {
+            match msg {
+                Ok(text) => ui.log(&text),
+                Err(ok) => {
+                    ui.log(if ok { "\n✓ Done.\n\n" } else { "\n✗ That did not work. See the messages above.\n\n" });
+                    break;
+                }
+            }
+        }
+        ui.set_busy(false);
+        rescan(&ui);
     });
 }
 
@@ -371,528 +154,405 @@ fn spawn_pkexec(cmd: String, tx: async_channel::Sender<String>) {
 // Widget helpers
 // ---------------------------------------------------------------------------
 
-fn action_row(title: &str, subtitle: &str) -> adw::ActionRow {
+fn info_row(title: &str, value: &str) -> adw::ActionRow {
     let row = adw::ActionRow::new();
+    row.set_use_markup(false);
     row.set_title(title);
-    row.set_subtitle(if subtitle.is_empty() { "—" } else { subtitle });
+    row.set_subtitle(if value.is_empty() { "—" } else { value });
     row.set_subtitle_selectable(true);
     row
 }
 
-fn pkg_group(title: &str, pkgs: &HashMap<String, String>, empty_msg: &str)
-    -> adw::PreferencesGroup
-{
-    let grp = adw::PreferencesGroup::new();
-    grp.set_title(title);
-    if pkgs.is_empty() {
-        let row = adw::ActionRow::new();
-        row.set_title(empty_msg);
-        grp.add(&row);
-    } else {
-        let mut sorted: Vec<_> = pkgs.iter().collect();
-        sorted.sort_by_key(|(k, _)| k.as_str());
-        for (name, ver) in sorted {
-            grp.add(&action_row(name, ver));
-        }
-    }
-    grp
+fn status_row(title: &str, badge: &str, class: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::new();
+    row.set_use_markup(false);
+    row.set_title(title);
+    let l = gtk4::Label::new(Some(badge));
+    l.add_css_class(class);
+    row.add_suffix(&l);
+    row
 }
 
-fn install_button_row(title: &str, subtitle: &str, cmd: String,
-                      tx: async_channel::Sender<String>,
-                      stack: adw::ViewStack) -> adw::ActionRow
-{
-    let row = adw::ActionRow::new();
-    row.set_title(title);
-    row.set_subtitle(subtitle);
+fn group(title: &str, description: Option<&str>) -> adw::PreferencesGroup {
+    let g = adw::PreferencesGroup::new();
+    g.set_title(&glib::markup_escape_text(title));
+    if let Some(d) = description {
+        g.set_description(Some(&glib::markup_escape_text(d)));
+    }
+    g
+}
+
+fn page(groups: &[adw::PreferencesGroup]) -> gtk4::ScrolledWindow {
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+    for g in groups {
+        vbox.append(g);
+    }
+    let clamp = adw::Clamp::new();
+    clamp.set_maximum_size(700);
+    clamp.set_margin_top(16);
+    clamp.set_margin_bottom(16);
+    clamp.set_margin_start(16);
+    clamp.set_margin_end(16);
+    clamp.set_child(Some(&vbox));
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&clamp));
+    scroll
+}
+
+/// A row that runs a script. With `confirm`, it asks first.
+fn action_row(ui: &Rc<Ui>, title: &str, subtitle: &str, script: String,
+              confirm: Option<&str>) -> adw::ActionRow {
+    let row = info_row(title, subtitle);
+    row.set_subtitle_selectable(false);
     row.set_activatable(true);
     row.add_suffix(&gtk4::Image::from_icon_name("system-software-install-symbolic"));
+    let (ui, title, confirm) = (ui.clone(), title.to_string(), confirm.map(String::from));
     row.connect_activated(move |_| {
-        // Switch to Action Log tab so user can watch progress
-        stack.set_visible_child_name("log");
-        spawn_pkexec(cmd.clone(), tx.clone());
+        let Some(text) = &confirm else {
+            run_as_root(&ui, &title, script.clone());
+            return;
+        };
+        let d = adw::AlertDialog::new(Some("Before you go ahead"), Some(text));
+        d.add_response("cancel", "Cancel");
+        d.add_response("go", "Install anyway");
+        d.set_response_appearance("go", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let (ui2, title, script) = (ui.clone(), title.clone(), script.clone());
+        d.connect_response(Some("go"), move |_, _| run_as_root(&ui2, &title, script.clone()));
+        d.present(Some(&ui.win));
     });
     row
 }
 
+fn package_group(title: &str, pkgs: &BTreeMap<String, String>, empty: &str) -> adw::PreferencesGroup {
+    let g = group(title, None);
+    if pkgs.is_empty() {
+        let row = adw::ActionRow::new();
+        row.set_title(empty);
+        g.add(&row);
+    }
+    for (name, ver) in pkgs {
+        g.add(&info_row(name, ver));
+    }
+    g
+}
+
 // ---------------------------------------------------------------------------
-// GPU detail page
+// Pages
 // ---------------------------------------------------------------------------
 
-fn build_gpu_page(gpu: &GpuInfo, free: bool, nonfree: bool,
-                  log_tx: async_channel::Sender<String>,
-                  stack: adw::ViewStack) -> gtk4::ScrolledWindow
-{
-    let scroll = gtk4::ScrolledWindow::new();
-    scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
+fn gpu_page(ui: &Rc<Ui>, gpu: &GpuInfo, all: &[GpuInfo], sys: &System) -> gtk4::ScrolledWindow {
+    let mut groups = Vec::new();
 
-    let clamp = adw::Clamp::new();
-    clamp.set_maximum_size(700);
-    clamp.set_margin_top(16);
-    clamp.set_margin_bottom(16);
-    clamp.set_margin_start(16);
-    clamp.set_margin_end(16);
+    let status = group(&gpu.name, Some(&gpu::summary(gpu, all, sys)));
+    if gpu.vendor == Vendor::Nvidia {
+        let b = gpu.branch();
+        let plan = gpu::nvidia_plan(gpu, all);
+        let secure_boot_note = sys.secure_boot == Some(true) && gpu.driver_in_use != "nvidia";
+        match &plan {
+            NvidiaPlan::Good => {
+                status.add(&status_row("NVIDIA driver", "Running ✓", "success"));
+            }
+            NvidiaPlan::Install | NvidiaPlan::WrongBranch(_) => {
+                let replace = matches!(plan, NvidiaPlan::WrongBranch(_));
+                let title = format!("{} the {} NVIDIA driver",
+                    if replace { "Switch to" } else { "Install" }, b.label());
+                let sub = if sys.nonfree {
+                    format!("Installs {}, builds it, and updates the boot image", b.akmod())
+                } else {
+                    format!("Adds the RPM Fusion repositories, then installs and builds {}", b.akmod())
+                };
+                let warn = b.x11_only().then_some(
+                    "This card's driver only works with X11. Fedora's normal GNOME desktop is \
+                     Wayland only, so installing it can leave you without a working desktop.\n\n\
+                     Unless you already use an X11 desktop such as Xfce, the built-in nouveau \
+                     driver is the safer choice.");
+                status.add(&action_row(ui, &title, &sub,
+                    gpu::install_nvidia_script(b, !sys.nonfree, replace), warn));
+            }
+            _ => {}
+        }
+        if matches!(plan, NvidiaPlan::Good | NvidiaPlan::NotLoaded) {
+            status.add(&action_row(ui, "Rebuild the driver",
+                "Only needed if the desktop broke after a kernel update (akmods and dracut)",
+                gpu::rebuild_script(b), None));
+        }
+        if secure_boot_note && b.installable() && plan != NvidiaPlan::Passthrough {
+            status.add(&status_row("Secure Boot is on: enroll the driver's key (see Help)",
+                                   "Needs attention", "warning"));
+        }
+    } else if gpu.vendor == Vendor::Intel && !gpu.integrated {
+        if gpu::has_intel_extras(gpu) {
+            status.add(&status_row("Video and compute extras", "Installed ✓", "success"));
+        } else {
+            status.add(&action_row(ui, "Install video and compute extras (optional)",
+                "Video encoding, OpenCL, and the intel_gpu_top monitor",
+                gpu::intel_extras_script(sys.nonfree), None));
+        }
+    }
+    groups.push(status);
 
-    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
-
-    // ── Identity group ───────────────────────────────────────────────────────
-    let is_igpu = gpu.vendor == Vendor::Amd && Vendor::is_amd_igpu(&gpu.pci_id)
-               || gpu.vendor == Vendor::Intel;
-    let gpu_label = if gpu.vendor == Vendor::Amd && Vendor::is_amd_igpu(&gpu.pci_id) {
-        format!("{} GPU (Integrated)", gpu.vendor.label())
-    } else if gpu.vendor == Vendor::Intel {
-        "Intel GPU (Integrated)".to_string()
-    } else {
-        format!("{} GPU", gpu.vendor.label())
-    };
-
-    let id_grp = adw::PreferencesGroup::new();
-    id_grp.set_title(&gpu_label);
-    id_grp.set_description(Some(gpu.vendor.subtitle()));
-    for (lbl, val) in [
-        ("PCI Slot",       gpu.slot.as_str()),
-        ("PCI ID",         gpu.pci_id.as_str()),
-        ("Driver in use",  gpu.driver_in_use.as_str()),
-        ("Kernel modules", gpu.driver_modules.as_str()),
+    let details = group("Details", None);
+    for (l, v) in [
+        ("Type", gpu.kind()),
+        ("Chip", gpu.chip.clone()),
+        ("Driver in use", gpu.driver_in_use.clone()),
+        ("Drivers that could run it", gpu.driver_modules.clone()),
+        ("PCI slot", gpu.slot.clone()),
+        ("PCI ID", gpu.pci_id.clone()),
     ] {
-        id_grp.add(&action_row(lbl, val));
+        details.add(&info_row(l, &v));
     }
     for (k, v) in &gpu.extra {
-        id_grp.add(&action_row(k, v));
+        details.add(&info_row(k, v));
     }
-    vbox.append(&id_grp);
+    groups.push(details);
 
-    // ── Driver action group (vendor-specific) ────────────────────────────────
-    match gpu.vendor {
-        Vendor::Nvidia => {
-            let nvidia_grp = adw::PreferencesGroup::new();
-            nvidia_grp.set_title("Driver Management");
+    groups.push(package_group("Installed packages", &gpu.installed, "No driver packages installed"));
+    if gpu.vendor == Vendor::Nvidia && gpu.branch().installable() {
+        groups.push(package_group("Newest available", &gpu.available,
+            if sys.nonfree { "Not known yet. Run: sudo dnf makecache" }
+            else { "RPM Fusion is not enabled" }));
+    }
+    page(&groups)
+}
 
-            // Determine correct driver branch for this specific GPU
-            let device_id = gpu.pci_id.split(':').nth(1).unwrap_or("");
-            let branch = nvidia_driver_branch(device_id);
-            let (pkg_list, branch_desc) = nvidia_packages_for_branch(branch);
-            let akmod_pkg = match branch {
-                "390xx" => "akmod-nvidia-390xx",
-                "470xx" => "akmod-nvidia-470xx",
-                _       => "akmod-nvidia",
-            };
-            let driver_installed = gpu.installed_pkgs.contains_key(akmod_pkg);
-
-            if !nonfree {
-                nvidia_grp.set_description(Some(
-                    "RPM Fusion nonfree is required for the NVIDIA proprietary driver."
-                ));
-                let tx = log_tx.clone();
-                let st = stack.clone();
-                let btn_label = format!("Install RPM Fusion & NVIDIA Driver ({})", branch_desc);
-                let cmd = format!("{} && dnf install -y {}", install_rpmfusion_cmd(), pkg_list);
-                nvidia_grp.add(&install_button_row(
-                    &btn_label,
-                    &format!("Installs RPM Fusion nonfree then {}", akmod_pkg),
-                    cmd, tx, st,
-                ));
-            } else if !driver_installed {
-                nvidia_grp.set_description(Some(
-                    &format!("NVIDIA driver not installed. Your GPU requires the {}.", branch_desc)
-                ));
-                let tx = log_tx.clone();
-                let st = stack.clone();
-                let btn_label = format!("Install NVIDIA Driver ({})", branch_desc);
-                let cmd = format!("dnf install -y {}", pkg_list);
-                nvidia_grp.add(&install_button_row(
-                    &btn_label,
-                    &format!("Installs {}", akmod_pkg),
-                    cmd, tx, st,
-                ));
-            } else {
-                nvidia_grp.set_description(Some(
-                    &format!("NVIDIA driver installed ({}). A reboot may be required after kernel updates for akmod to rebuild.", branch_desc)
-                ));
-                let row = adw::ActionRow::new();
-                row.set_title("Driver status");
-                let badge = gtk4::Label::new(Some("Installed ✓"));
-                badge.add_css_class("success");
-                row.add_suffix(&badge);
-                nvidia_grp.add(&row);
-            }
-            vbox.append(&nvidia_grp);
-        }
-
-
-        Vendor::Amd => {
-            if !is_igpu {
-                // Discrete AMD — note that no action needed
-                let amd_grp = adw::PreferencesGroup::new();
-                amd_grp.set_title("Driver Status");
-                amd_grp.set_description(Some(
-                    "AMD GPUs use the open-source amdgpu driver built into the kernel. \
-                     No proprietary driver or additional repositories are required."
-                ));
-                let row = adw::ActionRow::new();
-                row.set_title("amdgpu driver");
-                let badge = gtk4::Label::new(Some("In-kernel ✓"));
-                badge.add_css_class("success");
-                row.add_suffix(&badge);
-                amd_grp.add(&row);
-
-                // Optional: offer RPM Fusion free for extra Mesa/ROCm packages
-                if !free {
-                    let tx = log_tx.clone();
-                    let st = stack.clone();
-                    amd_grp.add(&install_button_row(
-                        "Install RPM Fusion (optional)",
-                        "Adds extra Mesa builds and ROCm compute packages",
-                        install_rpmfusion_cmd(),
-                        tx, st,
-                    ));
-                }
-                vbox.append(&amd_grp);
-            }
-            // iGPU — no action needed, no group shown
-        }
-
-        Vendor::Intel => {
-            let intel_grp = adw::PreferencesGroup::new();
-            intel_grp.set_title("Driver Status");
-            intel_grp.set_description(Some(
-                "Intel GPUs use the open-source i915/xe driver built into the kernel. \
-                 No additional repositories are required for basic operation."
-            ));
-            let row = adw::ActionRow::new();
-            row.set_title("i915/xe driver");
-            let badge = gtk4::Label::new(Some("In-kernel ✓"));
-            badge.add_css_class("success");
-            row.add_suffix(&badge);
-            intel_grp.add(&row);
-            vbox.append(&intel_grp);
-        }
-
-        Vendor::Unknown => {}
+fn system_page(ui: &Rc<Ui>, sys: &System) -> gtk4::ScrolledWindow {
+    let repos = group("RPM Fusion", Some(
+        "Extra repositories that carry the NVIDIA driver. AMD and Intel cards work without them."));
+    for (name, on) in [("rpmfusion-free", sys.free), ("rpmfusion-nonfree", sys.nonfree)] {
+        repos.add(&if on { status_row(name, "Enabled ✓", "success") }
+                   else { status_row(name, "Not enabled", "warning") });
+    }
+    if !sys.free || !sys.nonfree {
+        repos.add(&action_row(ui, "Set up RPM Fusion", "Adds and enables both repositories",
+                              gpu::rpmfusion_script(), None));
     }
 
-    // OpenGL / glxinfo group — call parse_glxinfo() directly
-    {
-        let glx_fields = parse_glxinfo();
-        let glx_grp = adw::PreferencesGroup::new();
-        glx_grp.set_title("OpenGL Information");
-        if glx_fields.is_empty() {
-            let row = adw::ActionRow::new();
-            row.set_title("glxinfo not available — install mesa-demos: dnf install mesa-demos");
-            row.add_css_class("dim-label");
-            glx_grp.add(&row);
-        } else {
-            for (label, value) in &glx_fields {
-                glx_grp.add(&action_row(label, value));
-            }
-        }
-        vbox.append(&glx_grp);
+    let boot = group("Secure Boot", Some("Matters only for NVIDIA cards. See Help."));
+    boot.add(&match sys.secure_boot {
+        Some(true) => status_row("Secure Boot", "On", "accent"),
+        Some(false) => status_row("Secure Boot", "Off", "dim-label"),
+        None => status_row("Secure Boot", "Could not tell", "dim-label"),
+    });
+
+    let gl = group("OpenGL", Some("What your desktop is drawing with right now."));
+    if sys.opengl.is_empty() {
+        gl.add(&info_row("Not available", "To see this, run: sudo dnf install glx-utils"));
     }
+    for (k, v) in &sys.opengl {
+        gl.add(&info_row(k, v));
+    }
+    page(&[repos, boot, gl])
+}
 
-    // ── Packages ─────────────────────────────────────────────────────────────
-    vbox.append(&pkg_group("Installed Packages", &gpu.installed_pkgs,
-                            "No relevant packages installed"));
-    vbox.append(&pkg_group("Available via RPM Fusion", &gpu.available_pkgs,
-                            "None found — check RPM Fusion repo status"));
-
-    clamp.set_child(Some(&vbox));
-    scroll.set_child(Some(&clamp));
-    scroll
+fn help_page() -> gtk4::ScrolledWindow {
+    let mut groups: Vec<_> = HELP.iter().map(|(title, text)| {
+        let g = group(title, None);
+        let l = gtk4::Label::new(Some(text));
+        l.set_wrap(true);
+        l.set_xalign(0.0);
+        l.set_selectable(true);
+        l.set_can_focus(false);
+        g.add(&l);
+        g
+    }).collect();
+    groups.push(group("About", Some(&format!(
+        "{APP_NAME} {VERSION}, by Ray McCaffity\nhttps://github.com/rxmccaf/fedora-gpu-manager\nGPL-3.0-or-later"))));
+    page(&groups)
 }
 
 // ---------------------------------------------------------------------------
-// Repos page
+// Window
 // ---------------------------------------------------------------------------
 
-fn build_repos_page(
-    free: bool,
-    nonfree: bool,
-    log_tx: async_channel::Sender<String>,
-    stack: adw::ViewStack,
-) -> gtk4::ScrolledWindow {
-    let scroll = gtk4::ScrolledWindow::new();
-    scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
-
-    let clamp = adw::Clamp::new();
-    clamp.set_maximum_size(700);
-    clamp.set_margin_top(16);
-    clamp.set_margin_bottom(16);
-    clamp.set_margin_start(16);
-    clamp.set_margin_end(16);
-
-    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
-
-    // Status group
-    let status_grp = adw::PreferencesGroup::new();
-    status_grp.set_title("Repository Status");
-    status_grp.set_description(Some(
-        "RPM Fusion extends Fedora with proprietary drivers and additional packages. \
-         Required for NVIDIA drivers; optional but recommended for AMD and Intel systems.",
-    ));
-    for (name, desc, enabled) in [
-        ("rpmfusion-free",    "Open-source GPU packages (Mesa, ROCm)", free),
-        ("rpmfusion-nonfree", "Proprietary GPU drivers (akmod-nvidia)", nonfree),
-    ] {
-        let row = adw::ActionRow::new();
-        row.set_title(name);
-        row.set_subtitle(desc);
-        let badge = gtk4::Label::new(Some(if enabled { "Enabled ✓" } else { "Disabled" }));
-        badge.add_css_class(if enabled { "success" } else { "warning" });
-        row.add_suffix(&badge);
-        status_grp.add(&row);
+/// Looks the machine over again and rebuilds the pages. The log is kept.
+fn rescan(ui: &Rc<Ui>) {
+    if ui.scanning.replace(true) {
+        return;
     }
-    vbox.append(&status_grp);
-
-    // Actions group — smart based on current state
-    let actions_grp = adw::PreferencesGroup::new();
-    actions_grp.set_title("Actions");
-
-    match (free, nonfree) {
-        (true, true) => {
-            let row = adw::ActionRow::new();
-            row.set_title("RPM Fusion fully configured");
-            let badge = gtk4::Label::new(Some("No action needed ✓"));
-            badge.add_css_class("success");
-            row.add_suffix(&badge);
-            actions_grp.add(&row);
+    ui.refresh.set_sensitive(false);
+    let (tx, rx) = async_channel::bounded(1);
+    let file = ui.lspci_file.clone();
+    thread::spawn(move || {
+        let _ = tx.send_blocking(gpu::scan(file.as_deref()));
+    });
+    let ui = ui.clone();
+    glib::MainContext::default().spawn_local(async move {
+        let result = rx.recv().await;
+        ui.scanning.set(false);
+        ui.refresh.set_sensitive(!ui.busy.get());
+        if let Ok((gpus, sys)) = result {
+            show_results(&ui, &gpus, &sys);
         }
-        (false, false) => {
-            actions_grp.set_description(Some(
-                "RPM Fusion is not installed. Click below to install both free and nonfree \
-                 repositories and enable the Cisco OpenH264 codec."
-            ));
-            let tx = log_tx.clone();
-            let st = stack.clone();
-            actions_grp.add(&install_button_row(
-                "Install RPM Fusion (free + nonfree)",
-                "Installs both repos and enables fedora-cisco-openh264",
-                install_rpmfusion_cmd(),
-                tx, st,
-            ));
-        }
-        (false, true) => {
-            let ver = run_cmd("rpm -E %fedora");
-            let ver = if ver.is_empty() { "$(rpm -E %fedora)".into() } else { ver };
-            let tx = log_tx.clone();
-            let st = stack.clone();
-            actions_grp.add(&install_button_row(
-                "Install rpmfusion-free",
-                "Adds Mesa, ROCm, and open-source GPU packages",
-                format!("dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{ver}.noarch.rpm"),
-                tx, st,
-            ));
-        }
-        (true, false) => {
-            let ver = run_cmd("rpm -E %fedora");
-            let ver = if ver.is_empty() { "$(rpm -E %fedora)".into() } else { ver };
-            let tx = log_tx.clone();
-            let st = stack.clone();
-            actions_grp.add(&install_button_row(
-                "Install rpmfusion-nonfree",
-                "Adds akmod-nvidia and proprietary NVIDIA drivers",
-                format!("dnf install -y https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{ver}.noarch.rpm"),
-                tx, st,
-            ));
-        }
-    }
-
-    // Driver support note
-    let note = gtk4::Label::new(Some(
-        "NVIDIA drivers (390xx, 470xx, current) are detected and installed automatically. \
-         With kernel 6.19 or newer, additional legacy AMD Radeon GPUs are also supported \
-         via the in-kernel amdgpu driver.",
-    ));
-    note.add_css_class("dim-label");
-    note.set_wrap(true);
-    note.set_halign(gtk4::Align::Start);
-    vbox.append(&note);
-
-    // CUDA/ROCm note
-    let cuda_note = gtk4::Label::new(Some(
-        "CUDA (NVIDIA) and ROCm (AMD) are optional compute frameworks used for AI, \
-         machine learning, and scientific workloads \u{2014} not required for normal \
-         GPU operation or gaming. These are not managed by this tool.",
-    ));
-    cuda_note.add_css_class("dim-label");
-    cuda_note.set_wrap(true);
-    cuda_note.set_halign(gtk4::Align::Start);
-    vbox.append(&cuda_note);
-
-    let auth_note = gtk4::Label::new(Some(
-        "All install actions require authentication via pkexec.",
-    ));
-    auth_note.add_css_class("dim-label");
-    auth_note.set_wrap(true);
-    auth_note.set_halign(gtk4::Align::Start);
-    vbox.append(&auth_note);
-
-    clamp.set_child(Some(&vbox));
-    scroll.set_child(Some(&clamp));
-    scroll
+    });
 }
 
-// ---------------------------------------------------------------------------
-// Action log page
-// ---------------------------------------------------------------------------
+fn show_results(ui: &Rc<Ui>, gpus: &[GpuInfo], sys: &System) {
+    let before = ui.stack.visible_child_name().map(|s| s.to_string());
+    for w in ui.pages.take() {
+        ui.stack.remove(&w);
+    }
+    let add = |w: gtk4::Widget, id: &str, title: &str, icon: &str| {
+        ui.stack.add_titled_with_icon(&w, Some(id), title, icon);
+        ui.pages.borrow_mut().push(w);
+    };
+    if gpus.is_empty() {
+        let p = adw::StatusPage::new();
+        p.set_icon_name(Some("video-display-symbolic"));
+        p.set_title("No graphics card found");
+        p.set_description(Some("Is lspci installed? Try: sudo dnf install pciutils"));
+        add(p.upcast(), "gpu0", "GPU", "video-display-symbolic");
+    }
+    for (i, g) in gpus.iter().enumerate() {
+        let twins = gpus.iter().filter(|o| o.vendor == g.vendor && o.integrated == g.integrated).count() > 1;
+        let mut title = g.vendor.label().to_string();
+        if g.integrated { title.push_str(" built-in"); }
+        if twins { title.push_str(&format!(" #{}", i + 1)); }
+        add(gpu_page(ui, g, gpus, sys).upcast(), &format!("gpu{i}"), &title, "video-display-symbolic");
+    }
+    add(system_page(ui, sys).upcast(), "system", "System", "computer-symbolic");
+    add(ui.log_page.clone().upcast(), "log", "Log", "utilities-terminal-symbolic");
+    add(help_page().upcast(), "help", "Help", "help-browser-symbolic");
 
-fn build_log_page(buffer: &gtk4::TextBuffer) -> gtk4::ScrolledWindow {
-    let sw = gtk4::ScrolledWindow::new();
-    sw.set_vexpand(true);
-    sw.set_hscrollbar_policy(gtk4::PolicyType::Automatic);
-    let tv = gtk4::TextView::new();
-    tv.set_editable(false);
-    tv.set_monospace(true);
-    tv.set_cursor_visible(false);
-    tv.set_left_margin(8);
-    tv.set_right_margin(8);
-    tv.set_top_margin(8);
-    tv.set_buffer(Some(buffer));
-    sw.set_child(Some(&tv));
-    sw
+    let want = before.filter(|n| ui.stack.child_by_name(n).is_some());
+    ui.stack.set_visible_child_name(want.as_deref().unwrap_or("gpu0"));
 }
 
-// ---------------------------------------------------------------------------
-// Main window
-// ---------------------------------------------------------------------------
-
-fn build_window(app: &adw::Application) {
+fn build_window(app: &adw::Application, lspci_file: Option<String>) {
+    if let Some(w) = app.active_window() {
+        w.present();
+        return;
+    }
     let win = adw::ApplicationWindow::new(app);
     win.set_title(Some(APP_NAME));
-    win.set_default_size(780, 700);
+    win.set_default_size(780, 760);
 
-    let log_buffer = gtk4::TextBuffer::new(None);
-    let (log_tx, log_rx) = async_channel::unbounded::<String>();
-    let (scan_tx, scan_rx) = async_channel::unbounded::<(Vec<GpuInfo>, bool, bool)>();
-
-    // Header
     let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&adw::WindowTitle::new(APP_NAME, APP_VERSION)));
-    let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
-    refresh_btn.set_tooltip_text(Some("Refresh"));
-    header.pack_end(&refresh_btn);
+    header.set_title_widget(Some(&adw::WindowTitle::new(APP_NAME, VERSION)));
+    let refresh = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    refresh.set_tooltip_text(Some("Check again"));
+    header.pack_end(&refresh);
+    let spinner = gtk4::Spinner::new();
+    spinner.set_visible(false);
+    header.pack_end(&spinner);
 
-    // Stack
+    let log = gtk4::TextBuffer::new(None);
+    let view = gtk4::TextView::with_buffer(&log);
+    view.set_editable(false);
+    view.set_monospace(true);
+    view.set_cursor_visible(false);
+    view.set_wrap_mode(gtk4::WrapMode::WordChar);
+    for f in [gtk4::TextView::set_left_margin, gtk4::TextView::set_right_margin,
+              gtk4::TextView::set_top_margin, gtk4::TextView::set_bottom_margin] {
+        f(&view, 8);
+    }
+    let log_page = gtk4::ScrolledWindow::new();
+    log_page.set_vexpand(true);
+    log_page.set_child(Some(&view));
+
     let stack = adw::ViewStack::new();
+    let wait = adw::StatusPage::new();
+    wait.set_icon_name(Some("computer-symbolic"));
+    wait.set_title("Looking at your graphics cards…");
+    stack.add_named(&wait, Some("wait"));
 
-    // Scanning placeholder
-    let placeholder = adw::StatusPage::new();
-    placeholder.set_icon_name(Some("computer-symbolic"));
-    placeholder.set_title("Scanning…");
-    placeholder.set_description(Some("Detecting GPUs and querying package database"));
-    stack.add_titled(&placeholder, Some("scanning"), "GPUs");
-
-    // Initial repos page
-    let repos_page = build_repos_page(false, false, log_tx.clone(), stack.clone());
-    stack.add_titled(&repos_page, Some("repos"), "Repos");
-
-    // Log page
-    let log_page = build_log_page(&log_buffer);
-    stack.add_titled(&log_page, Some("log"), "Action Log");
-
-    // ViewSwitcherBar
     let switcher = adw::ViewSwitcherBar::new();
     switcher.set_stack(Some(&stack));
     switcher.set_reveal(true);
 
-    // Banner
-    let banner = adw::Banner::new("One or more RPM Fusion repositories are not enabled");
-    banner.set_button_label(Some("Go to Repos"));
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&header);
+    view.add_bottom_bar(&switcher);
+    view.set_content(Some(&stack));
+    win.set_content(Some(&view));
+
+    let ui = Rc::new(Ui {
+        win: win.clone(), stack, log_page, log, refresh, spinner,
+        busy: Cell::new(false), scanning: Cell::new(false),
+        pages: RefCell::new(vec![wait.upcast()]),
+        lspci_file,
+    });
     {
-        let stack2 = stack.clone();
-        banner.connect_button_clicked(move |_| {
-            stack2.set_visible_child_name("repos");
+        let ui2 = ui.clone();
+        ui.refresh.connect_clicked(move |_| rescan(&ui2));
+    }
+    {
+        // Closing in the middle of an install would cut dnf off.
+        let ui2 = ui.clone();
+        win.connect_close_request(move |_| {
+            if ui2.busy.get() {
+                ui2.message("Still working", "Stopping now could leave the driver half installed. \
+                                              Wait for \"Done\" on the Log page.");
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
         });
     }
-
-    // Layout
-    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    content.append(&banner);
-    content.append(&stack);
-
-    let toolbar_view = adw::ToolbarView::new();
-    toolbar_view.add_top_bar(&header);
-    toolbar_view.add_bottom_bar(&switcher);
-    toolbar_view.set_content(Some(&content));
-
-    win.set_content(Some(&toolbar_view));
     win.present();
-
-    // Pump log lines into TextBuffer
-    {
-        let buf = log_buffer.clone();
-        gtk4::glib::MainContext::default().spawn_local(async move {
-            while let Ok(line) = log_rx.recv().await {
-                buf.insert(&mut buf.end_iter(), &line);
-            }
-        });
-    }
-
-    // Background scan
-    thread::spawn(move || {
-        let mut gpus = detect_gpus();
-        for gpu in &mut gpus {
-            enrich_gpu(gpu);
-        }
-        let (free, nonfree) = rpmfusion_enabled();
-        let _ = scan_tx.send_blocking((gpus, free, nonfree));
-    });
-
-    // Handle scan result
-    let stack_r  = stack.clone();
-    let banner_r = banner.clone();
-    let log_tx_r = log_tx.clone();
-
-    gtk4::glib::MainContext::default().spawn_local(async move {
-        if let Ok((gpus, free, nonfree)) = scan_rx.recv().await {
-            if let Some(child) = stack_r.child_by_name("scanning") {
-                stack_r.remove(&child);
-            }
-
-            for (i, gpu) in gpus.iter().enumerate() {
-                let page = build_gpu_page(gpu, free, nonfree,
-                                          log_tx_r.clone(), stack_r.clone());
-                let id    = format!("gpu{i}");
-                let is_igpu = gpu.vendor == Vendor::Amd && Vendor::is_amd_igpu(&gpu.pci_id);
-                let title = if gpus.len() == 1 {
-                    format!("{} GPU", gpu.vendor.label())
-                } else if is_igpu {
-                    format!("{} iGPU", gpu.vendor.label())
-                } else if gpu.vendor == Vendor::Intel {
-                    "Intel iGPU".to_string()
-                } else {
-                    format!("{} #{}", gpu.vendor.label(), i + 1)
-                };
-                stack_r.add_titled(&page, Some(id.as_str()), &title);
-            }
-
-            if !gpus.is_empty() {
-                stack_r.set_visible_child_name("gpu0");
-            }
-
-            if let Some(old) = stack_r.child_by_name("repos") {
-                stack_r.remove(&old);
-            }
-            let new_repos = build_repos_page(free, nonfree, log_tx_r, stack_r.clone());
-            stack_r.add_titled(&new_repos, Some("repos"), "Repos");
-
-            banner_r.set_revealed(!free || !nonfree);
-        }
-    });
-
-    // Refresh
-    let app2 = app.clone();
-    refresh_btn.connect_clicked(move |_| {
-        for w in app2.windows() { w.close(); }
-        app2.activate();
-    });
+    rescan(&ui);
 }
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
+fn print_list(file: Option<&str>) {
+    let (gpus, sys) = gpu::scan(file);
+    if gpus.is_empty() {
+        println!("No graphics card found.");
+    }
+    for g in &gpus {
+        println!("{} ({})", g.name, g.kind());
+        println!("  Chip:           {}  [{}]  slot {}", g.chip, g.pci_id, g.slot);
+        println!("  Driver in use:  {}", g.driver_in_use);
+        for (k, v) in &g.extra {
+            println!("  {:<15} {v}", format!("{k}:"));
+        }
+        println!("  {}\n", gpu::summary(g, &gpus, &sys));
+    }
+    let onoff = |b| if b { "enabled" } else { "not enabled" };
+    println!("RPM Fusion:  free {}, nonfree {}", onoff(sys.free), onoff(sys.nonfree));
+    println!("Secure Boot: {}", match sys.secure_boot {
+        Some(true) => "on", Some(false) => "off", None => "could not tell",
+    });
+}
+
+fn usage() {
+    println!("Usage: fedora-gpu-manager [OPTION]\n\n\
+        Shows each graphics card and installs the driver it needs.\n\
+        With no option, opens the window.\n\n\
+        \x20 -l, --list         print the cards and what they need, then exit\n\
+        \x20     --lspci FILE   use saved `lspci -nnk` output instead of this machine's cards\n\
+        \x20                    (for testing)\n\
+        \x20 -h, --help         show this help\n\
+        \x20 -V, --version      show the version");
+}
+
 fn main() {
-    let app = adw::Application::new(Some(APP_ID), gtk4::gio::ApplicationFlags::empty());
-    app.connect_activate(build_window);
-    app.run();
+    let (mut list, mut file) = (false, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-l" | "--list" => list = true,
+            "-h" | "--help" => return usage(),
+            "-V" | "--version" => return println!("fedora-gpu-manager {VERSION}"),
+            "--lspci" => match args.next() {
+                Some(f) if std::path::Path::new(&f).is_file() => file = Some(f),
+                Some(f) => { eprintln!("No such file: {f}"); std::process::exit(2) }
+                None => { eprintln!("--lspci needs a file name"); std::process::exit(2) }
+            },
+            _ => { eprintln!("Unknown option: {a}\nTry: fedora-gpu-manager --help"); std::process::exit(2) }
+        }
+    }
+    if list {
+        return print_list(file.as_deref());
+    }
+    let app = adw::Application::new(Some(APP_ID), Default::default());
+    app.connect_activate(move |a| build_window(a, file.clone()));
+    app.run_with_args::<&str>(&[]);
 }

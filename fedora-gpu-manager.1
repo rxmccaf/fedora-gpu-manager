@@ -1,0 +1,82 @@
+.TH FEDORA\-GPU\-MANAGER 1 "2026-12-31" "fedora-gpu-manager 1.3.0" "User Commands"
+.SH NAME
+fedora\-gpu\-manager \- show graphics cards and install the drivers they need
+.SH SYNOPSIS
+.B fedora\-gpu\-manager
+.RB [ \-l ]
+.RB [ \-\-lspci
+.IR FILE ]
+.SH DESCRIPTION
+Finds each graphics card in a Fedora 45 machine, works out which driver it
+needs, and installs that driver from RPM Fusion when asked. AMD and Intel
+drivers are already part of Fedora, so those cards usually need nothing.
+.PP
+With no option it opens a window. Looking never needs a password; installing
+asks for one through
+.BR pkexec (1).
+.SH OPTIONS
+.TP
+.BR \-l ", " \-\-list
+Print the cards and what they need, then exit. Works without a desktop.
+.TP
+.BI \-\-lspci " FILE"
+Use saved output of
+.B lspci \-nnk
+instead of looking at this machine. For testing.
+.TP
+.BR \-h ", " \-\-help
+Show a short help text.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH NVIDIA DRIVER FAMILIES
+.TP
+.B akmod\-nvidia
+GTX 16 series, RTX 20 series and newer.
+.TP
+.B akmod\-nvidia\-580xx
+GTX 750, GTX 900 and GTX 10 series.
+.TP
+.B akmod\-nvidia\-470xx
+Most GTX 600 and 700 series. X11 only.
+.TP
+.B akmod\-nvidia\-390xx
+GTX 400 and 500 series. X11 only.
+.SH WHAT INSTALLING DOES
+Adds RPM Fusion if it is missing, installs the driver packages, builds the
+kernel module with
+.BR akmods ,
+checks that the module really exists for the newest installed kernel, and
+updates the boot image with
+.BR "dracut \-\-force" .
+Wait for "Done" on the Log page before rebooting.
+.PP
+.B Rebuild the driver
+repeats the last steps with
+.BR "akmods \-\-force" .
+Use it if the desktop breaks after a kernel update.
+.SH SECURE BOOT
+With Secure Boot on, the NVIDIA driver loads only if its signing key is
+enrolled. This is done once per machine:
+.PP
+.nf
+.RS
+sudo kmodgenca \-a
+sudo mokutil \-\-import /etc/pki/akmods/certs/public_key.der
+.RE
+.fi
+.PP
+Choose a one\-time password, reboot, pick "Enroll MOK" and type that password.
+.SH FILES
+.TP
+.I /var/cache/akmods/
+Build logs, for when a driver does not build.
+.SH BUGS
+https://github.com/rxmccaf/fedora\-gpu\-manager/issues
+.SH AUTHOR
+Ray McCaffity
+.SH SEE ALSO
+.BR lspci (8),
+.BR akmods (1),
+.BR dracut (8),
+.BR mokutil (1)

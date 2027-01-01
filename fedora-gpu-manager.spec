@@ -1,11 +1,12 @@
 Name:           fedora-gpu-manager
-Version:        1.2.0
-Release:        1%{?dist}
+Version:        1.3.0
+Release:        2%{?dist}
 Summary:        GPU driver detection and management tool for Fedora
 
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://github.com/rxmccaf/fedora-gpu-manager
 Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
+ExclusiveArch:  x86_64
 
 BuildRequires:  cargo
 BuildRequires:  rust
@@ -13,14 +14,19 @@ BuildRequires:  gtk4-devel
 BuildRequires:  libadwaita-devel
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  gcc
+BuildRequires:  desktop-file-utils
 
-Requires:       gtk4
-Requires:       libadwaita
+Requires:       pciutils
+Requires:       polkit
+Requires:       adwaita-icon-theme
+Recommends:     glx-utils
+Recommends:     mokutil
 
 %description
-fedora-gpu-manager detects NVIDIA, AMD, and Intel GPUs on Fedora systems,
-shows active drivers, installed packages, RPM Fusion repo status, and
-provides one-click driver installation via a GTK4/libadwaita native UI.
+Shows each graphics card in a Fedora machine, works out which driver it needs,
+and installs it from RPM Fusion on request. Handles the current NVIDIA driver
+and the older 580xx, 470xx and 390xx families, builds the kernel module, and
+updates the boot image. AMD and Intel cards are detected and explained.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -29,17 +35,32 @@ provides one-click driver installation via a GTK4/libadwaita native UI.
 cargo build --release --offline
 
 %install
-install -Dm755 target/release/fedora-gpu-manager \
-    %{buildroot}%{_bindir}/fedora-gpu-manager
-install -Dm644 fedora-gpu-manager.desktop \
-    %{buildroot}%{_datadir}/applications/fedora-gpu-manager.desktop
+install -Dpm755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
+install -Dpm644 io.github.rxmccaf.GpuManager.desktop %{buildroot}%{_datadir}/applications/io.github.rxmccaf.GpuManager.desktop
+install -Dpm644 %{name}.1 %{buildroot}%{_mandir}/man1/%{name}.1
+
+%check
+cargo test --release --offline
+desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.rxmccaf.GpuManager.desktop
 
 %files
 %license LICENSE
 %doc README.md
-%{_bindir}/fedora-gpu-manager
-%{_datadir}/applications/fedora-gpu-manager.desktop
+%{_bindir}/%{name}
+%{_datadir}/applications/io.github.rxmccaf.GpuManager.desktop
+%{_mandir}/man1/%{name}.1*
 
 %changelog
-* Sat Apr 18 2026 Ray McCaffity <rxmccaf@gmail.com> - 1.0.1-1
+* Thu Dec 31 2026 Ray McCaffity <rxmccaf@users.noreply.github.com> - 1.3.0-2
+- Ask dnf which repositories are enabled (Fedora 45 moved the .repo files)
+
+* Thu Dec 31 2026 Ray McCaffity <rxmccaf@users.noreply.github.com> - 1.3.0-1
+- Update for Fedora 45
+- Pick the right NVIDIA driver by card generation, add the 580xx family
+- Build and check the module, and run dracut, before asking for a reboot
+- Add a rebuild button, Secure Boot warning, help page, man page and --list
+- Recognise Intel Arc cards and offer optional extras
+- Correct the license tag
+
+* Sat Apr 18 2026 Ray McCaffity <rxmccaf@users.noreply.github.com> - 1.0.1-1
 - Initial COPR release with vendored dependencies

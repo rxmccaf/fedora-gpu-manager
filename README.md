@@ -1,99 +1,73 @@
 # fedora-gpu-manager
 
-A native GTK4/libadwaita GPU driver detection and management tool for Fedora 44+.
+Shows each graphics card in your Fedora machine, tells you which driver it needs, and installs it for you.
 
-Inspired by Linux Mint's Driver Manager, built for Fedora with a proper Adwaita UI and no Python runtime dependency.
+Inspired by Linux Mint's Driver Manager. Written in Rust with GTK4, with no Python needed.
 
 ![GPU Driver Manager](screenshot.png)
 
-## Features
+## What it does
 
-- Detects **NVIDIA**, **AMD** (discrete + integrated), and **Intel** GPUs via `lspci`
-- Shows active kernel driver and kernel modules per GPU
-- Lists installed driver packages with versions
-- Queries RPM Fusion repositories for available packages
-- **RPM Fusion install** — one-click install of free + nonfree repos via `pkexec`
-- **NVIDIA driver install** — installs `akmod-nvidia` and supporting packages via `pkexec`
-- Distinguishes integrated vs discrete GPUs (AMD iGPU, Intel iGPU)
-- Vendor-appropriate messaging — AMD and Intel users told no action needed
-- Action Log tab streams all pkexec output in real time
-- Fast startup — scanning runs in a background thread
-- Single compiled binary, no Python/Ruby runtime required
-
-## Screenshots
-
-| GPU Detection | Repo Management |
-|---|---|
-| NVIDIA GPU with driver status | RPM Fusion install and status |
+- Finds **NVIDIA**, **AMD** and **Intel** graphics, and tells built-in graphics from real cards
+- Picks the right NVIDIA driver for the card, including the older 580xx, 470xx and 390xx families
+- Notices when the wrong NVIDIA driver is installed and offers to switch
+- Sets up RPM Fusion if you don't have it
+- Builds the driver, checks that it really built, and updates the boot image before telling you to reboot
+- Has a **Rebuild** button for when a kernel update breaks the desktop
+- Warns you when Secure Boot will keep the NVIDIA driver from loading
+- Offers optional video and compute extras for Intel Arc cards
+- `fedora-gpu-manager --list` prints it all in a terminal
 
 ## Requirements
 
-### Runtime
-- Fedora 44+
-- `libadwaita` (usually pre-installed with GNOME)
-- `gtk4` (usually pre-installed with GNOME)
-- `pciutils` (provides `lspci`, usually pre-installed)
-- `polkit` (provides `pkexec`, usually pre-installed)
+**Fedora 45.** Other releases are not tested.
 
-### Build
-```bash
-sudo dnf install -y rust cargo gtk4-devel libadwaita-devel pkg-config gcc
+## Installing
+
+Download the RPM from the [Releases](https://github.com/rxmccaf/fedora-gpu-manager/releases) page, then:
+
+```
+sudo dnf install ./fedora-gpu-manager-1.3.0-2.fc45.x86_64.rpm
 ```
 
-## Building
+Help is built in (the Help page), and there is a man page: `man fedora-gpu-manager`.
 
-```bash
+## Which card gets which driver
+
+| Cards | Driver | |
+|---|---|---|
+| NVIDIA GTX 16, RTX 20 and newer | `akmod-nvidia` | |
+| NVIDIA GTX 750, GTX 900, GTX 10 | `akmod-nvidia-580xx` | |
+| NVIDIA GTX 600, most GTX 700 | `akmod-nvidia-470xx` | X11 only |
+| NVIDIA GTX 400, GTX 500 | `akmod-nvidia-390xx` | X11 only |
+| NVIDIA GeForce 300 and older | none | uses the built-in nouveau driver |
+| AMD | nothing to install | part of Fedora |
+| Intel, including Arc | nothing to install | part of Fedora, extras optional |
+
+## What has been tested
+
+Detection is tested with real output from an RTX 5080, an RTX 5080 laptop, an RTX 3050 Ti laptop, a Radeon RX 7800 XT, and built-in AMD and Intel graphics. The driver choice was also checked against NVIDIA's own supported-card lists.
+
+**Testers wanted:** installing on GTX 10 series and older cards, and anything Intel Arc, has not been tried on real hardware. If you have one, please [open an issue](https://github.com/rxmccaf/fedora-gpu-manager/issues) and include the output of `fedora-gpu-manager --list`.
+
+## Building it yourself
+
+```
+sudo dnf install rust cargo gcc gtk4-devel libadwaita-devel
 git clone https://github.com/rxmccaf/fedora-gpu-manager.git
 cd fedora-gpu-manager
 cargo build --release
 ./target/release/fedora-gpu-manager
 ```
 
-## Installing (manual)
+## Not included, on purpose
 
-```bash
-sudo install -Dm755 target/release/fedora-gpu-manager /usr/local/bin/fedora-gpu-manager
-```
-
-## GPU Support Matrix
-
-| Vendor | Detection | Driver Info | Install Driver | Notes |
-|--------|-----------|-------------|----------------|-------|
-| NVIDIA | ✅ | ✅ | ✅ akmod-nvidia | Requires RPM Fusion nonfree |
-| AMD Discrete | ✅ | ✅ | N/A | amdgpu in-kernel, no install needed |
-| AMD Integrated | ✅ | ✅ | N/A | Identified as iGPU automatically |
-| Intel Integrated | ✅ | ✅ | N/A | i915/xe in-kernel, no install needed |
-
-## RPM Fusion
-
-This tool can install and configure RPM Fusion repositories:
-- **rpmfusion-free** — open-source packages (Mesa, ROCm)
-- **rpmfusion-nonfree** — proprietary drivers (akmod-nvidia)
-
-All privileged operations use `pkexec` and prompt for authentication.
-
-## Limitations (v1.0)
-
-- Legacy NVIDIA drivers (390xx, 470xx series) are not managed — planned for a future release
-- CUDA and ROCm toolchain packages are out of scope by design — advanced users who need these don't need a GUI
-- Intel Arc discrete GPU support not yet tested
-- Vulkan device info is system-wide, not per-GPU
-
-## Roadmap
-
-**v1.1**
-- Legacy NVIDIA driver detection and install (390xx, 470xx) — needs tester hardware
-
-**v1.2**
-- `glxinfo -B` output on GPU pages (OpenGL renderer, version, direct rendering status)
-- Per-device Vulkan info
-
-**v2.0**
-- COPR/Fedora package submission
+- The CUDA toolkit and ROCm. People who need those don't need a window to install them.
+- Kernel boot options such as `force_probe`. A mistake there can leave you with no display.
 
 ## License
 
-GPLv3+ — see [LICENSE](LICENSE)
+GPL-3.0-or-later. See [LICENSE](LICENSE).
 
 ## Author
 
