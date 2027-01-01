@@ -24,11 +24,14 @@ Inspired by Linux Mint's Driver Manager. Written in Rust with GTK4, with no Pyth
 
 ## Installing
 
-Download the RPM from the [Releases](https://github.com/rxmccaf/fedora-gpu-manager/releases) page, then:
+From [COPR](https://copr.fedorainfracloud.org/coprs/fedster370/fedora-gpu-manager/):
 
 ```
-sudo dnf install ./fedora-gpu-manager-1.3.0-2.fc45.x86_64.rpm
+sudo dnf copr enable fedster370/fedora-gpu-manager
+sudo dnf install fedora-gpu-manager
 ```
+
+Updates arrive with your normal `dnf upgrade`. If you would rather not add a repository, there is an RPM on the [Releases](https://github.com/rxmccaf/fedora-gpu-manager/releases) page.
 
 Help is built in (the Help page), and there is a man page: `man fedora-gpu-manager`.
 
